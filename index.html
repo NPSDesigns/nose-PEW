@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Nose PEW — Webcam + Voice Shooter</title>
+<style>
+  :root{--bg:#05070f;--panel:#0e1426;--accent:#7dd3fc;--accent2:#a78bfa;}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:radial-gradient(1200px 1200px at 30% -10%, #1a213a 0,#0a0f1b 55%,#05070f 100%);color:#eaf1ff;font:16px/1.4 system-ui,Segoe UI,Roboto,Arial}
+  #app{display:grid;grid-template-columns:320px 1fr;gap:16px;height:100%;padding:16px}
+  @media (max-width: 900px){#app{grid-template-columns:1fr;grid-template-rows:auto 1fr;}}
+  .panel{background:linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,.02));border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:16px;box-shadow:0 10px 40px rgba(0,0,0,.35);backdrop-filter:blur(6px)}
+  h1{margin:0;font-size:20px}
+  .sub{font-size:12px;opacity:.75;margin:6px 0 10px}
+  .controls{display:flex;flex-direction:column;gap:10px}
+  button, select, input[type="range"]{background:linear-gradient(180deg,#1d2440,#0d1224);color:#eaf1ff;border:1px solid rgba(255,255,255,.15);border-radius:12px;padding:10px 12px;cursor:pointer}
+  button:disabled{opacity:.6;cursor:not-allowed}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .hint{font-size:12px;opacity:.75}
+  .kbd{font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding:2px 6px; border:1px solid rgba(255,255,255,.2); border-radius:6px; font-size:12px; background:#10183a;}
+  .canvas-wrap{position:relative;height:100%;overflow:hidden;border-radius:16px}
+  canvas{width:100%;height:100%;display:block;border-radius:16px}
+  video{display:none}
+  .hud{position:absolute;top:8px;left:8px;right:8px;display:flex;justify-content:space-between;gap:8px;font-size:14px;pointer-events:none}
+  .hud .pill{background:rgba(16,24,48,.8);border:1px solid rgba(255,255,255,.1);border-radius:999px;padding:6px 10px;box-shadow:0 4px 16px rgba(0,0,0,.25)}
+  .toast{position:fixed;bottom:16px;right:16px;background:rgba(16,24,48,.9);border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:10px 12px;font-size:13px;opacity:.95}
+  a{color:#a5b4fc}
+</style>
+
+<!-- MediaPipe classic -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+</head>
+<body>
+<div id="app">
+  <div class="panel">
+    <h1>Nose <span style="color:#7dd3fc">PEW</span></h1>
+    <div class="sub">Aim with your NOSE. Say “PEW” to fire. (Fallback: press <span class="kbd">Space</span>.)</div>
+    <div class="controls">
+      <div class="row"><button id="startCam">🎥 Start Camera</button><button id="startMic">🎙️ Enable Voice</button></div>
+      <div class="row"><label>Nose landmark</label>
+        <select id="noseIndex">
+          <option value="1">#1 (default)</option>
+          <option value="4">#4</option>
+          <option value="197">#197</option>
+          <option value="2">#2</option>
+          <option value="94">#94</option>
+        </select></div>
+      <div class="row"><label>Sensitivity</label><input id="sens" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+      <div class="row"><label>Difficulty</label>
+        <select id="difficulty">
+          <option value="easy">Easy</option>
+          <option value="normal" selected>Normal</option>
+          <option value="hard">Hard</option>
+        </select>
+      </div>
+      <div class="row"><button id="reset">🔄 Reset</button><button id="fullscreen">⛶ Fullscreen</button></div>
+      <div class="hint">Tips: keep your face well lit; sit ~2–4ft from the camera.</div>
+      <div class="hint">Voice uses your browser’s Speech Recognition. If it’s not available, use Space.</div>
+      <div class="hint">Hit score <strong>50</strong> to win.</div>
+      <div class="hint">Nothing is recorded; everything runs in your browser.</div>
+      <div><a href="https://docs.github.com/en/pages/quickstart" target="_blank">Deploy to GitHub Pages</a></div>
+    </div>
+  </div>
+
+  <div class="panel canvas-wrap">
+    <canvas id="game"></canvas>
+    <video id="webcam" playsinline></video>
+    <div class="hud">
+      <div class="pill" id="scoreEl">Score: 0</div>
+      <div class="pill" id="statusEl">Cam: ❌ | Voice: ❌</div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast">Say “PEW” to shoot! (or press Space)</div>
+
+<script>
+const els = {
+  game: document.getElementById('game'),
+  video: document.getElementById('webcam'),
+  startCam: document.getElementById('startCam'),
+  startMic: document.getElementById('startMic'),
+  reset: document.getElementById('reset'),
+  fullscreen: document.getElementById('fullscreen'),
+  score: document.getElementById('scoreEl'),
+  status: document.getElementById('statusEl'),
+  toast: document.getElementById('toast'),
+  noseIndex: document.getElementById('noseIndex'),
+  sens: document.getElementById('sens'),
+  difficulty: document.getElementById('difficulty'),
+};
+const ctx = els.game.getContext('2d');
+let W=1280,H=720; function resize(){ const r=els.game.parentElement.getBoundingClientRect(); let cw=r.width,ch=r.height; const ratio=16/9; if(cw/ch>ratio) cw=ch*ratio; else ch=cw/ratio; els.game.width=cw|0; els.game.height=ch|0; W=els.game.width; H=els.game.height; } window.addEventListener('resize', resize); resize();
+
+// Game state
+let targets=[], shots=[], particles=[], score=0, playing=false;
+let nose={x:W/2,y:H/2,ok:false};
+let lastShotAt=0, shootCooldown=180; // ms
+function setDifficulty(v){ if(v==='easy'){ shootCooldown=120;} else if (v==='hard'){ shootCooldown=240;} else { shootCooldown=180;} }
+setDifficulty(els.difficulty.value);
+els.difficulty.addEventListener('change', e=> setDifficulty(e.target.value));
+
+function toast(msg, ms=2000){ els.toast.textContent=msg; els.toast.style.opacity='1'; setTimeout(()=> els.toast.style.opacity='0', ms); }
+
+// Background stars
+let t=0;
+function drawBG(){
+  const g = ctx.createLinearGradient(0,0,W,H);
+  g.addColorStop(0, `hsl(${(t*10)%360},70%,12%)`);
+  g.addColorStop(1, `hsl(${(120+(t*6))%360},70%,6%)`);
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  for(let i=0;i<100;i++){ const x=(i*137.3 + t*22)%W; const y=(i*97.7 + t*13)%H; const r=(i%5)+1; ctx.globalAlpha=.3; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fillStyle='white'; ctx.fill(); ctx.globalAlpha=1; }
+}
+
+// Targets (spacecraft)
+function spawnTarget(){
+  const side = Math.random()<0.5? 'left':'right';
+  const y = 60 + Math.random()*(H-120);
+  const speed = 0.8 + Math.random()*1.8;
+  targets.push({ x: side==='left' ? -40 : W+40, y, vx: side==='left'? speed: -speed, r: 22+Math.random()*18, hp:1 });
+  if(targets.length>20) targets.shift();
+}
+setInterval(spawnTarget, 900);
+
+// Draw a stylized spacecraft
+function drawShip(s){
+  ctx.save();
+  ctx.translate(s.x,s.y);
+  ctx.rotate(Math.atan2(0, s.vx));
+  ctx.fillStyle='rgba(180,220,255,.9)';
+  ctx.beginPath();
+  ctx.moveTo(-s.r*0.7, -s.r*0.4);
+  ctx.lineTo(s.r*0.9, 0);
+  ctx.lineTo(-s.r*0.7, s.r*0.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,.5)'; ctx.stroke();
+
+  // window
+  ctx.beginPath(); ctx.arc(-s.r*0.1,0,s.r*0.22,0,Math.PI*2); ctx.fillStyle='rgba(120,180,255,.9)'; ctx.fill();
+  ctx.restore();
+}
+
+// Shots
+function shoot(){
+  const now = performance.now();
+  if (now - lastShotAt < shootCooldown) return;
+  lastShotAt = now;
+  shots.push({x:nose.x, y:nose.y, vx: 0, vy: -8, life: 120});
+  // muzzle flash particles
+  for(let i=0;i<12;i++){
+    const a = -Math.PI/2 + (Math.random()-0.5)*0.6;
+    const sp = 2+Math.random()*3;
+    particles.push({x:nose.x,y:nose.y,vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, life:30+Math.random()*20, hue:(Math.random()*360)|0});
+  }
+}
+
+function drawShots(){
+  ctx.fillStyle='white';
+  shots.forEach(s=>{ s.x+=s.vx; s.y+=s.vy; s.life--; ctx.beginPath(); ctx.arc(s.x,s.y,4,0,Math.PI*2); ctx.fill(); });
+  shots = shots.filter(s=> s.life>0 && s.y>-10 && s.y<H+10);
+}
+
+function drawParticles(){
+  particles.forEach(p=>{ p.x+=p.vx; p.y+=p.vy; p.vy+=0.08; p.life--; });
+  particles = particles.filter(p=>p.life>0);
+  particles.forEach(p=>{ ctx.fillStyle = `hsl(${p.hue},85%,60%)`; ctx.fillRect(p.x-2,p.y-2,4,4); });
+}
+
+function updateTargets(){
+  targets.forEach(s=>{ s.x += s.vx; });
+  targets = targets.filter(s=> s.x>-80 && s.x<W+80);
+}
+
+function collide(){
+  for(const s of shots){
+    for(const e of targets){
+      const dx=e.x-s.x, dy=e.y-s.y;
+      if (dx*dx + dy*dy < (e.r+6)*(e.r+6)){
+        e.hp=0; s.life=0;
+        score += 5;
+        for(let i=0;i<40;i++){
+          const a=Math.random()*Math.PI*2; const sp=1+Math.random()*3;
+          particles.push({x:e.x,y:e.y,vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, life:40+Math.random()*40, hue:(180+Math.random()*90)|0});
+        }
+      }
+    }
+  }
+  targets = targets.filter(e=> e.hp>0);
+  shots = shots.filter(s=> s.life>0);
+}
+
+// Nose reticle
+function drawReticle(){
+  if (!nose.ok) return;
+  ctx.save();
+  ctx.translate(nose.x, nose.y);
+  ctx.strokeStyle='rgba(255,255,255,.85)';
+  ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(0,0,18,0,Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-26,0); ctx.lineTo(-12,0); ctx.moveTo(26,0); ctx.lineTo(12,0); ctx.moveTo(0,-26); ctx.lineTo(0,-12); ctx.moveTo(0,26); ctx.lineTo(0,12); ctx.stroke();
+  ctx.restore();
+}
+
+// MediaPipe FaceMesh
+let camera=null, latestFace=null;
+const face = new FaceMesh({locateFile:(f)=>`https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}`});
+face.setOptions({maxNumFaces:1, refineLandmarks:true, minDetectionConfidence:0.5, minTrackingConfidence:0.5});
+face.onResults(res=>{ latestFace = res; });
+
+async function startCamera(){
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720}, audio:false});
+    els.video.srcObject = stream;
+    await els.video.play();
+    camera = new Camera(els.video, {
+      onFrame: async ()=> { await face.send({image: els.video}); },
+      width: 1280, height: 720
+    });
+    camera.start();
+    statusFlags.cam = true; updateStatus();
+    toast('Camera ready. Aim with your nose.');
+  }catch(e){
+    console.error(e); toast('Camera blocked. Check permissions.', 3000);
+  }
+}
+
+function updateNose(){
+  if (!latestFace?.multiFaceLandmarks?.length) { nose.ok=false; return; }
+  const lm = latestFace.multiFaceLandmarks[0];
+  const idx = parseInt(els.noseIndex.value,10) || 1;
+  const p = lm[idx] || lm[1];
+  // mirror horizontally so it feels like a mirror
+  nose.x = (1-p.x)*W;
+  nose.y = (p.y)*H;
+  nose.ok = true;
+}
+els.noseIndex.addEventListener('change', ()=> toast('Changed nose landmark.'));
+
+// Voice recognition (Web Speech API)
+let recog=null, statusFlags={cam:false, mic:false};
+function setupRecognition(){
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR){ toast('Speech Recognition not available. Use Space to shoot.'); return; }
+  recog = new SR();
+  recog.lang = 'en-US';
+  recog.continuous = true;
+  recog.interimResults = true;
+  recog.onresult = (event)=>{
+    for(let i=event.resultIndex;i<event.results.length;i++){
+      const res = event.results[i];
+      const text = res[0].transcript.trim().toLowerCase();
+      if (text.includes('pew')){
+        shoot();
+      }
+    }
+  };
+  recog.onend = ()=>{ if(statusFlags.mic){ try{ recog.start(); }catch(e){} } };
+}
+
+async function startMic(){
+  try{
+    setupRecognition();
+    if (recog){ recog.start(); statusFlags.mic=true; updateStatus(); toast('Voice ready. Say "PEW"!'); }
+  }catch(e){
+    console.error(e); toast('Mic blocked or unsupported. Use Space.', 3000);
+  }
+}
+
+function updateStatus(){
+  els.status.textContent = `Cam: ${statusFlags.cam?'✅':'❌'} | Voice: ${statusFlags.mic?'✅':'❌'}`;
+}
+
+// Input wires
+els.startCam.addEventListener('click', startCamera);
+els.startMic.addEventListener('click', startMic);
+els.reset.addEventListener('click', ()=>{ score=0; targets=[]; shots=[]; particles=[]; });
+els.fullscreen.addEventListener('click', ()=>{ if(document.fullscreenElement){ document.exitFullscreen(); } else { els.game.requestFullscreen(); }});
+window.addEventListener('keydown', (e)=>{ if(e.code==='Space'){ shoot(); } });
+
+// Main loop
+function loop(){
+  t += 1/60;
+  drawBG();
+  updateNose();
+  updateTargets();
+  collide();
+  drawShots();
+  targets.forEach(drawShip);
+  drawParticles();
+  drawReticle();
+  // HUD
+  els.score.textContent = 'Score: ' + score;
+  // win condition
+  if (score>=50){
+    ctx.fillStyle='rgba(0,0,0,.6)';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='white'; ctx.textAlign='center';
+    ctx.font='700 28px system-ui,Segoe UI,Roboto';
+    ctx.fillText('YOU WIN! Say "PEW" to keep blasting or press Reset.', W/2, H/2);
+  }
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
